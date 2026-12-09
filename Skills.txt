@@ -1,0 +1,79 @@
+Technical skills
+
+Programming languages
+- C# — Advanced — Unity, .NET, WinForms and ASP.NET Core.
+- Python — Intermediate
+- JavaScript — Intermediate — Used in production at MCM Research, plus Vue and Alpine.js.
+- PHP — Junior to intermediate — Used in production at MCM Research.
+- Rust — Junior — Internship projects, with Tokio and Ratatui.
+- C++ — Beginner to junior — SFML.
+- Lua — Junior to intermediate — LoveD2.
+- Java — junior
+
+Frameworks and libraries
+- .NET — .NET, ASP.NET Core, WinForms
+- Alpine.js
+- Vue
+- Chart.js
+- Node.js
+- Tailwind CSS
+- Rust libs — Tokio, Ratatui
+- Unity
+- Godot(C#)
+- Unreal
+- Love2D
+- SFML
+- Spring Boot
+- Thymeleaf
+- Spectra Console — Spectra Console
+
+Tools
+- Visual Studio — Mine favourite IDE, but it dont work on Linux(mine current OS(no I dont arch I use Debian))
+- VS Code — Cheap ripe off for Visual Studio, but can run on Linux
+- JetBrains Rider — Pretty cool, but mostly paid
+- JetBrains IntelliJ — insine good IDE, happly I am a student(becuase this is also paid but can get a free student account)
+- WSL — Cool way to use linux while using windows
+- NuGet
+- GitHub — More down then up
+- Git — Cool tool better then github
+- Postman
+- Npm
+- Docker — Still learning it
+- Cargo — Best package manager ever
+- NeoVim — To look like a cool hacker
+- DBeaver
+- PhpMyAdmin
+- MariaDB
+- Linux — It works better then windows
+- Windows — xp, vista, 7, 8, 10, 11
+- Android
+- Ubuntu
+- Linux mint
+- Arch Linux
+- Gemini
+- Claude
+- Z.ai
+- Deepseek
+- ChatGpt
+- OpenCode
+- Maven
+- Olama
+
+Concepts
+- Prompt engineering — I like coding more but can write prompts for AI
+- Bitwise operations — I like it. It like logic gates
+- Memory mapping
+- RGB565 color encoding — insine good IDE, happly I am a student(becuase this is also paid but can get a free student account)
+- Binary
+- Hexadecimal
+- 6502 assembly — I can only read it not write, I understand it
+- Design patterns — Cool and way dcleaner then noramle code
+- MVC Framework
+- SOLID — Cleaner then normale code
+- Big-O notation — Cool and handy to pridict how good you algorithm is
+- Algebra
+- Arithmetic
+- HTTP
+- OOP
+- CRUD
+- Comand Line

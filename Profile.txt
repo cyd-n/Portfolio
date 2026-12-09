@@ -1,0 +1,15 @@
+Quidon Roethof — Software Developer
+HBO Software Development, part-time
+
+I'm a 20-year-old developer from the Netherlands. I started with Unity at 14 and got serious about programming at 16. I like knowing what happens underneath the frameworks, so a lot of my projects go low: a CPU emulator, NES assembly, a stack-based virtual machine and a compiler that runs in the browser. I also build practical things, like an AI assistant and the internal tools I shipped during my internship at MCM Research. I finished MBO 4 Software Development in 2026 and now study HBO Software Development part-time at Bit Academy.
+
+Languages — Nederlands, English
+Portfolio domain — cyd-n.nl
+Portrait — quidon.jpg
+
+Contact and profiles
+- EMAIL — quidonroethof4@gmail.com
+- GITHUB — Cyd'n — https://github.com/cyd-n
+- LINKEDIN — Quidon Roethof — https://www.linkedin.com/in/quidon-roethof-97794a2ab/
+- ITCH — CydnGames — https://cydngames.itch.io/
+- CV — coming soon

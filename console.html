@@ -1,0 +1,1207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page Console</title>
+  <script src="https://cdn.tailwindcss.com/3.4.16"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    .crt { text-shadow: 0 0 .45rem currentColor; }
+    .crt::after {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background:
+        repeating-linear-gradient(transparent 0 2px, rgb(0 0 0 / 24%) 2px 3px),
+        radial-gradient(ellipse at center, transparent 55%, rgb(0 0 0 / 55%));
+    }
+  </style>
+</head>
+<body class="crt bg-black font-mono text-base leading-relaxed text-[#85ff9e] [color-scheme:dark]">
+  <main x-data="pageTerminal" x-cloak aria-label="Page console"
+        class="h-[100dvh] overflow-y-auto p-[clamp(1rem,3vw,2.5rem)]"
+        @click.self="$refs.prompt.focus()">
+    <ul x-show="!editor" role="log" aria-label="Console output">
+      <template x-for="line in lines" :key="line.id">
+        <li class="whitespace-pre-wrap break-words"
+            :class="{ 'text-amber-300': line.level === 'warn', 'text-red-300': line.level === 'error' }"
+            x-text="line.text"></li>
+      </template>
+    </ul>
+    <form x-show="!editor" class="flex items-start gap-2" @submit.prevent="onEnter">
+      <span aria-hidden="true">&gt;</span>
+      <input x-ref="prompt" x-model="draft" aria-label="Terminal input"
+             type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+             class="min-w-0 flex-1 bg-transparent text-inherit caret-current outline-none [text-shadow:inherit]">
+    </form>
+    <template x-if="editor">
+      <section aria-label="Nano editor" class="flex h-full flex-col gap-3"
+               @keydown.ctrl.s.prevent="saveEditor()" @keydown.ctrl.o.prevent="saveEditor()"
+               @keydown.ctrl.x.prevent="closeEditor()">
+        <h1 class="font-bold" x-text="'nano — ' + editor.path + (editor.binary ? ' (Base64)' : '')"></h1>
+        <textarea x-ref="editorText" x-model="editor.text" aria-label="File contents"
+                  :readonly="editor.loading || editor.saving" spellcheck="false" wrap="off"
+                  @keydown.tab.prevent="insertEditorTab($event.target)"
+                  class="min-h-0 flex-1 resize-none border border-green-800 bg-black p-3 font-mono text-inherit focus:border-green-400 focus:outline-none"></textarea>
+        <p x-show="editor.status" role="status" x-text="editor.status"></p>
+        <div class="flex gap-4">
+          <button type="button" class="underline disabled:opacity-50"
+                  :disabled="editor.loading || editor.saving" @click="saveEditor()">Save (Ctrl+O)</button>
+          <button type="button" class="underline disabled:opacity-50"
+                  :disabled="editor.saving" @click="closeEditor()">Exit (Ctrl+X)</button>
+        </div>
+      </section>
+    </template>
+  </main>
+
+  <script>
+    let terminal;
+    let nextLineId = 0;
+    const pending = [];
+    const dir = [{
+      name: "Quidon",
+      files: [
+        { name: "Profile.txt" },
+        { name: "Projects.txt" },
+        { name: "Experience.txt" },
+        { name: "Skills.txt" },
+        { name: "quidon.jpg", type: "image" }
+      ],
+      directories: [{
+        name: "programs",
+        files: [
+          "hello.js", "hello.bf", "hello.ws", "hello.ts", "hello.lua", "hello.py",
+          "hello.rb", "hello.php", "hello.sql", "hello.c", "hello.cpp", "hello.rs",
+          "hello-c.wasm", "hello-cpp.wasm", "hello-rust.wasm",
+          "Hello.cs", "Hello.csproj", "hello-csharp.mjs", "Hello.java", "hello.jar",
+          "hello.pas", "hello-pascal.js"
+        ].map(name => ({ name, asset: "programs/" + name }))
+      }]
+    }];
+
+    function findDirectory(path, currentDir) {
+      const directories = [{ name: "", directories: dir }];
+      const relativePath = path.startsWith("/") ? path : currentDir + "/" + path;
+      for (const name of relativePath.split("/")) {
+        if (!name || name === ".") continue;
+        if (name === "..") {
+          if (directories.length > 1) directories.pop();
+          continue;
+        }
+        const child = directories.at(-1).directories?.find(entry => entry.name === name);
+        if (!child) return null;
+        directories.push(child);
+      }
+      return {
+        path: directories.map(entry => entry.name).join("/") || "/",
+        directory: directories.at(-1)
+      };
+    }
+
+    function findEntryParent(path, currentDir) {
+      const separator = path.lastIndexOf("/");
+      const parentPath = separator < 0 ? "." : path.slice(0, separator) || "/";
+      const location = findDirectory(parentPath, currentDir);
+      return {
+        parent: location?.directory,
+        path: location?.path,
+        parentPath,
+        name: path.slice(separator + 1)
+      };
+    }
+
+    function locateEntries(query, entries = { directories: dir }, path = "") {
+      return [
+        ...(entries.files ?? []).map(file => path + "/" + file.name),
+        ...(entries.directories ?? []).flatMap(directory => [
+          path + "/" + directory.name,
+          ...locateEntries(query, directory, path + "/" + directory.name)
+        ])
+      ].filter(entry => entry.includes(query));
+    }
+
+    function findFile(path, currentDir, visited = new Set()) {
+      const { parent, path: parentPath, name } = findEntryParent(path, currentDir);
+      const file = parent?.files?.find(entry => entry.name === name);
+      if (!file || visited.has(file)) return null;
+      if (file.link === undefined) return file;
+      visited.add(file);
+      return findFile(file.link, parentPath, visited);
+    }
+
+    async function readText(file) {
+      if (isBinary(file)) throw new Error("not a text file");
+      if (file.handle) return (await file.handle.getFile()).text();
+      if (file.content?.text !== undefined) return file.content.text;
+      if (file.content?.bytes !== undefined) return new TextDecoder("utf-8", { fatal: true }).decode(file.content.bytes);
+      return (await fetchAsset(file)).text();
+    }
+
+    function isBinary(file) {
+      return file.type === "image" || /\.(wasm|jar|jpe?g|png|gif|webp|pdf|zip)$/i.test(file.asset ?? file.name);
+    }
+
+    async function readBinary(file) {
+      if (file.handle) return (await file.handle.getFile()).arrayBuffer();
+      if (file.content?.bytes !== undefined) return file.content.bytes;
+      if (file.content?.text !== undefined) return new TextEncoder().encode(file.content.text).buffer;
+      return (await fetchAsset(file)).arrayBuffer();
+    }
+
+    async function readFileView(file, forceBinary = false) {
+      if (!forceBinary && !isBinary(file) && file.content?.text !== undefined) {
+        return { text: file.content.text };
+      }
+      const bytes = await readBinary(file);
+      if (!forceBinary && !isBinary(file) && file.content?.bytes === undefined) {
+        try {
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          if (!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)) return { text };
+        } catch {
+          // Non-UTF-8 files are displayed as bytes.
+        }
+      }
+      return { bytes };
+    }
+
+    function encodeBase64(buffer) {
+      const bytes = new Uint8Array(buffer);
+      const chunks = [];
+      const size = 24576;
+      for (let offset = 0; offset < bytes.length; offset += size) {
+        chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + size))));
+      }
+      return chunks.join("");
+    }
+
+    function decodeBase64(text) {
+      try {
+        return Uint8Array.from(atob(text.replace(/\s/g, "")), character => character.charCodeAt(0)).buffer;
+      } catch {
+        throw new Error("Enter valid Base64 to save a binary file");
+      }
+    }
+
+    async function printableFile(file) {
+      const view = await readFileView(file);
+      return view.bytes === undefined ? view.text : "[Base64]\n" + encodeBase64(view.bytes);
+    }
+
+    function assetUrl(file) {
+      return "./" + (file.asset ?? file.name).split("/").map(encodeURIComponent).join("/");
+    }
+
+    async function fetchAsset(file) {
+      const response = await fetch(assetUrl(file));
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response;
+    }
+
+    let javaRuntime;
+    let nextJavaArchive = 0;
+    async function runJava(bytes) {
+      javaRuntime ??= new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://cjrtnc.leaningtech.com/5.0/loader.js";
+        script.onload = () => Promise.resolve().then(() => window.cheerpjInit()).then(resolve, error => {
+          script.remove();
+          reject(error);
+        });
+        script.onerror = () => {
+          script.remove();
+          reject(new Error("Could not load CheerpJ"));
+        };
+        document.head.append(script);
+      }).catch(error => {
+        javaRuntime = undefined;
+        throw error;
+      });
+      await javaRuntime;
+      const path = "/str/testsite-" + nextJavaArchive++ + ".jar";
+      window.cheerpOSAddStringFile(path, new Uint8Array(bytes));
+      try {
+        const status = await window.cheerpjRunJar(path);
+        if (status) throw new Error("Java exited with status " + status);
+      } finally {
+        window.cheerpOSRemoveStringFile(path);
+      }
+    }
+
+    function readError(error) {
+      if (error instanceof TypeError && location.protocol === "file:") {
+        return "Open the terminal through a local HTTP server to read files.";
+      }
+      return error.message;
+    }
+
+    function textLines(text) {
+      if (!text) return [];
+      const lines = text.split(/\r?\n/);
+      if (lines.at(-1) === "") lines.pop();
+      return lines;
+    }
+
+    function formatCalendar(now) {
+      const year = now.getFullYear();
+      const month = now.getMonth();
+      const firstDay = new Date(year, month, 1).getDay();
+      const lastDate = new Date(year, month + 1, 0).getDate();
+      const cells = Array(firstDay).fill("    ");
+      for (let date = 1; date <= lastDate; date++) {
+        const label = String(date).padStart(2);
+        cells.push(date === now.getDate() ? "[" + label + "]" : " " + label + " ");
+      }
+      const weeks = [];
+      for (let index = 0; index < cells.length; index += 7) {
+        weeks.push(cells.slice(index, index + 7).join("").trimEnd());
+      }
+      return [
+        now.toLocaleDateString(undefined, { month: "long", year: "numeric" }),
+        " Su  Mo  Tu  We  Th  Fr  Sa",
+        ...weeks,
+        "",
+        now.toLocaleString()
+      ].join("\n");
+    }
+
+    function runProgram(language, source, input) {
+      const url = URL.createObjectURL(new Blob(
+        ["(" + programWorker.toString() + ")();"],
+        { type: "text/javascript" }
+      ));
+      return new Promise((resolve, reject) => {
+        const worker = language === "csharp" ? new Worker(url, { type: "module" }) : new Worker(url);
+        const externalRuntime = !["js", "bf", "ws", "pascal"].includes(language);
+        const executionTimeout = () => finish(reject, new Error("Execution timed out"));
+        let timer = externalRuntime
+          ? setTimeout(() => finish(reject, new Error("Runtime loading timed out")), 45000)
+          : setTimeout(executionTimeout, 3000);
+        function finish(callback, value) {
+          clearTimeout(timer);
+          worker.terminate();
+          callback(value);
+        }
+        worker.onmessage = ({ data }) => {
+          if (data.ready) {
+            clearTimeout(timer);
+            timer = setTimeout(executionTimeout, 3000);
+          } else {
+            finish(resolve, data);
+          }
+        };
+        worker.onerror = event => finish(reject, new Error(event.message || "Worker failed"));
+        worker.postMessage({ language, source, input });
+      }).finally(() => URL.revokeObjectURL(url));
+    }
+
+    function programWorker() {
+      // Register a listener so .NET can use the worker's onmessage slot during startup.
+      addEventListener("message", async ({ data: { language, source, input } }) => {
+        const output = [];
+        try {
+          if (language === "ts") {
+            importScripts("https://cdnjs.cloudflare.com/ajax/libs/typescript/5.9.3/typescript.min.js");
+            postMessage({ ready: true });
+            const compiled = ts.transpileModule(source, {
+              compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+              reportDiagnostics: true
+            });
+            const errors = compiled.diagnostics.filter(item => item.category === ts.DiagnosticCategory.Error);
+            if (errors.length) throw new Error(errors.map(item => ts.flattenDiagnosticMessageText(item.messageText, "\n")).join("\n"));
+            source = compiled.outputText;
+          }
+          if (language === "js" || language === "ts" || language === "pascal") {
+            const stringify = value => {
+              if (typeof value !== "object" || value === null) return String(value);
+              try { return JSON.stringify(value); }
+              catch { return String(value); }
+            };
+            for (const level of ["log", "info", "warn", "error", "debug"]) {
+              console[level] = (...values) => {
+                output.push(values.map(stringify).join(" "));
+              };
+            }
+            const result = await (0, eval)(language === "pascal" ? source + "\n;rtl.run(); void 0;" : source);
+            if (result !== undefined) output.push(stringify(result));
+          } else if (language === "lua") {
+            const base = "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/dist/";
+            importScripts(base + "index.js");
+            const lua = await new wasmoon.LuaFactory(base + "glue.wasm").createEngine();
+            try {
+              lua.global.set("writeOutput", line => { output.push(line); });
+              await lua.doString(`
+                function print(...)
+                  local parts = {}
+                  for i = 1, select("#", ...) do
+                    parts[i] = tostring(select(i, ...))
+                  end
+                  writeOutput(table.concat(parts, "\\t"))
+                end
+              `);
+              postMessage({ ready: true });
+              await lua.doString(source);
+            } finally {
+              lua.global.close();
+            }
+          } else if (language === "py") {
+            const base = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/";
+            importScripts(base + "pyodide.js");
+            const python = await loadPyodide({ indexURL: base });
+            python.setStdout({ batched: line => { output.push(line); } });
+            python.setStderr({ batched: line => { output.push(line); } });
+            postMessage({ ready: true });
+            const result = await python.runPythonAsync(source);
+            result?.destroy?.();
+          } else if (language === "csharp") {
+            const { run } = await import(source);
+            await run(line => { output.push(String(line)); }, () => postMessage({ ready: true }));
+          } else if (language === "ruby") {
+            const { DefaultRubyVM } = await import("https://cdn.jsdelivr.net/npm/@ruby/wasm-wasi@2.10.1/dist/browser/+esm");
+            const response = await fetch("https://cdn.jsdelivr.net/npm/@ruby/4.0-wasm-wasi@2.10.1/dist/ruby+stdlib.wasm");
+            if (!response.ok) throw new Error("Ruby runtime download failed: HTTP " + response.status);
+            const { vm } = await DefaultRubyVM(await WebAssembly.compile(await response.arrayBuffer()));
+            vm.eval('require "stringio"; $terminal_stdout = StringIO.new; $stdout = $stderr = $terminal_stdout');
+            postMessage({ ready: true });
+            try {
+              vm.eval(source);
+            } finally {
+              output.push(vm.eval("$terminal_stdout.string").toString());
+            }
+          } else if (language === "php") {
+            // The browser build declares Emscripten DOM targets at startup.
+            // CLI PHP uses neither target, but they must exist in the worker.
+            globalThis.document = {};
+            globalThis.window = globalThis;
+            const { PhpWeb } = await import("https://cdn.jsdelivr.net/npm/php-wasm@0.1.0/PhpWeb.mjs");
+            const php = new PhpWeb();
+            const chunks = [];
+            for (const event of ["output", "error"]) {
+              php.addEventListener(event, ({ detail }) => { chunks.push(String(detail)); });
+            }
+            await php.binary;
+            postMessage({ ready: true });
+            try {
+              const status = await php.run(source);
+              if (status) throw new Error("PHP exited with status " + status);
+            } finally {
+              output.push(chunks.join(""));
+            }
+          } else if (language === "sql") {
+            const base = "https://cdn.jsdelivr.net/npm/sql.js@1.13.0/dist/";
+            importScripts(base + "sql-wasm.js");
+            const sqlite = await initSqlJs({ locateFile: filename => base + filename });
+            const database = new sqlite.Database();
+            postMessage({ ready: true });
+            try {
+              for (const { columns, values } of database.exec(source)) {
+                output.push([columns, ...values].map(row => row.map(value => value ?? "NULL").join("\t")).join("\n"));
+              }
+            } finally {
+              database.close();
+            }
+          } else if (language === "wasm") {
+            const { WASI, File, OpenFile, ConsoleStdout } = await import("https://cdn.jsdelivr.net/npm/@bjorn3/browser_wasi_shim@0.4.2/+esm");
+            const chunks = [];
+            const consoleOutput = new ConsoleStdout(bytes => { chunks.push(bytes.slice()); });
+            const wasi = new WASI(["program"], [], [new OpenFile(new File(new Uint8Array())), consoleOutput, consoleOutput]);
+            const { instance } = await WebAssembly.instantiate(source, { wasi_snapshot_preview1: wasi.wasiImport });
+            postMessage({ ready: true });
+            try {
+              const status = wasi.start(instance);
+              if (status) throw new Error("Program exited with status " + status);
+            } finally {
+              const decoder = new TextDecoder();
+              output.push(chunks.map(bytes => decoder.decode(bytes, { stream: true })).join("") + decoder.decode());
+            }
+          } else {
+            output.push(language === "bf" ? brainfuck(source, input) : whitespace(source, input));
+          }
+          postMessage({ output });
+        } catch (error) {
+          postMessage({ output, error: String(error) });
+        }
+      }, { once: true });
+
+      function brainfuck(source, input) {
+        const code = source.replace(/[^+\-<>.,\[\]]/g, "");
+        const jumps = new Map();
+        const brackets = [];
+        for (let index = 0; index < code.length; index++) {
+          if (code[index] === "[") brackets.push(index);
+          if (code[index] === "]") {
+            const start = brackets.pop();
+            if (start === undefined) throw new Error("Unmatched ]");
+            jumps.set(start, index);
+            jumps.set(index, start);
+          }
+        }
+        if (brackets.length) throw new Error("Unmatched [");
+        const tape = new Map();
+        const bytes = new TextEncoder().encode(input);
+        const output = [];
+        let pointer = 0;
+        let read = 0;
+        for (let index = 0; index < code.length; index++) {
+          const value = tape.get(pointer) ?? 0;
+          switch (code[index]) {
+            case ">": pointer++; break;
+            case "<":
+              if (pointer === 0) throw new Error("Tape pointer moved before the first cell");
+              pointer--;
+              break;
+            case "+": tape.set(pointer, (value + 1) & 255); break;
+            case "-": tape.set(pointer, (value - 1) & 255); break;
+            case ".": output.push(value); break;
+            case ",": tape.set(pointer, bytes[read++] ?? 0); break;
+            case "[": if (value === 0) index = jumps.get(index); break;
+            case "]": if (value !== 0) index = jumps.get(index); break;
+          }
+        }
+        return new TextDecoder().decode(Uint8Array.from(output));
+      }
+
+      function whitespace(source, input) {
+        const instructions = {
+          SS: "push", SNS: "duplicate", SNT: "swap", SNN: "discard", STS: "copy", STN: "slide",
+          TSSS: "add", TSST: "subtract", TSSN: "multiply", TSTS: "divide", TSTT: "modulo",
+          TTS: "store", TTT: "retrieve",
+          NSS: "label", NST: "call", NSN: "jump", NTS: "zero", NTT: "negative", NTN: "return", NNN: "end",
+          TNSS: "printChar", TNST: "printNumber", TNTS: "readChar", TNTT: "readNumber"
+        };
+        const numeric = new Set(["push", "copy", "slide"]);
+        const labeled = new Set(["label", "call", "jump", "zero", "negative"]);
+        const code = source.replace(/[^ \t\n]/g, "").replace(/ /g, "S").replace(/\t/g, "T").replace(/\n/g, "N");
+        const program = [];
+        const labels = new Map();
+        for (let cursor = 0; cursor < code.length;) {
+          const prefix = [2, 3, 4].map(length => code.slice(cursor, cursor + length))
+            .find(token => Object.hasOwn(instructions, token));
+          if (!prefix) throw new Error("Invalid Whitespace instruction at token " + cursor);
+          cursor += prefix.length;
+          const operation = instructions[prefix];
+          let argument;
+          if (numeric.has(operation) || labeled.has(operation)) {
+            const end = code.indexOf("N", cursor);
+            if (end < 0) throw new Error("Unterminated Whitespace argument");
+            argument = code.slice(cursor, end);
+            cursor = end + 1;
+            if (numeric.has(operation)) {
+              if (!argument.length) throw new Error("Missing Whitespace number sign");
+              const bits = argument.slice(1).replace(/S/g, "0").replace(/T/g, "1");
+              argument = (argument[0] === "T" ? -1n : 1n) * BigInt("0b" + (bits || "0"));
+            }
+          }
+          if (operation === "label") {
+            if (labels.has(argument)) throw new Error("Duplicate Whitespace label");
+            labels.set(argument, program.length);
+          }
+          program.push({ operation, argument });
+        }
+
+        const stack = [];
+        const calls = [];
+        const heap = new Map();
+        const output = [];
+        let cursor = 0;
+        function pop() {
+          if (!stack.length) throw new Error("Whitespace stack underflow");
+          return stack.pop();
+        }
+        function jump(label) {
+          if (!labels.has(label)) throw new Error("Unknown Whitespace label");
+          return labels.get(label);
+        }
+        const arithmetic = {
+          add: (a, b) => a + b,
+          subtract: (a, b) => a - b,
+          multiply: (a, b) => a * b,
+          divide: (a, b) => a / b - (a % b !== 0n && (a < 0n) !== (b < 0n) ? 1n : 0n),
+          modulo: (a, b) => (a % b + b) % b
+        };
+        for (let index = 0; index < program.length; index++) {
+          const { operation, argument } = program[index];
+          if (Object.hasOwn(arithmetic, operation)) {
+            const right = pop();
+            stack.push(arithmetic[operation](pop(), right));
+            continue;
+          }
+          switch (operation) {
+            case "push": stack.push(argument); break;
+            case "duplicate": { const top = pop(); stack.push(top, top); break; }
+            case "swap": { const top = pop(); const below = pop(); stack.push(top, below); break; }
+            case "discard": pop(); break;
+            case "copy":
+              if (argument < 0n || argument >= stack.length) throw new Error("Invalid Whitespace stack index");
+              stack.push(stack.at(-1 - Number(argument)));
+              break;
+            case "slide": {
+              const top = pop();
+              if (argument < 0n || argument > stack.length) throw new Error("Invalid Whitespace slide count");
+              stack.length -= Number(argument);
+              stack.push(top);
+              break;
+            }
+            case "store": { const value = pop(); heap.set(pop(), value); break; }
+            case "retrieve": {
+              const address = pop();
+              if (!heap.has(address)) throw new Error("Uninitialized Whitespace heap address");
+              stack.push(heap.get(address));
+              break;
+            }
+            case "call": calls.push(index); index = jump(argument); break;
+            case "jump": index = jump(argument); break;
+            case "zero": if (pop() === 0n) index = jump(argument); break;
+            case "negative": if (pop() < 0n) index = jump(argument); break;
+            case "return":
+              if (!calls.length) throw new Error("Whitespace return without a call");
+              index = calls.pop();
+              break;
+            case "end": return output.join("");
+            case "printChar": output.push(String.fromCodePoint(Number(pop()))); break;
+            case "printNumber": output.push(String(pop())); break;
+            case "readChar": {
+              const character = input.codePointAt(cursor);
+              heap.set(pop(), BigInt(character ?? -1));
+              if (character !== undefined) cursor += character > 65535 ? 2 : 1;
+              break;
+            }
+            case "readNumber": {
+              const end = input.indexOf("\n", cursor);
+              const line = input.slice(cursor, end < 0 ? undefined : end).trim();
+              if (!/^[+-]?\d+$/.test(line)) throw new Error("Whitespace expected numeric input");
+              cursor = end < 0 ? input.length : end + 1;
+              heap.set(pop(), BigInt(line));
+              break;
+            }
+          }
+        }
+        throw new Error("Missing Whitespace end instruction");
+      }
+    }
+
+    document.addEventListener("alpine:init", () => {
+      Alpine.data("pageTerminal", () => ({
+        lines: [],
+        draft: "",
+        editor: null,
+        currentDir: "/Quidon",
+        homeDir: "/Quidon",
+        init() {
+          terminal = this;
+          for (const { text, level } of pending) this.print(text, level);
+          pending.length = 0;
+          if (document.readyState === "complete") {
+            this.onLoad();
+          } else {
+            window.addEventListener("load", () => this.onLoad(), { once: true });
+          }
+        },
+        onLoad() {
+          this.print("==========================================================================================================================\n" +
+                  "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀\n" +
+                  "⠀⠀⠀⠀⠀⠀⢀⣤⣶⣾⣿⣿⣿⣿⣷⣦⣄⠀⠀⠀⠀⠀⠘⣿⣿⣿⣿⣿⣦⠀⠀⠀⠀⠀⠀⢀⣾⣿⣿⣿⣿⡿⠀⠀⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣦⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣶⣶⣶⣶⣦⡀⠀⠀⠀⠀⠀⢰⣶⣶⣶⣶⣶⠀⠀\n" +
+                  "⠀⠀⠀⠀⢀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣆⠀⠀⠀⠀⠸⣿⣿⣿⣿⣿⡆⠀⠀⠀⠀⠀⣼⣿⣿⣿⣿⣿⠁⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣷⡀⠀⠀⠀⠀⢸⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⠀⢠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀⠀⠀⠹⣿⣿⣿⣿⣿⡄⠀⠀⠀⣸⣿⣿⣿⣿⣿⠃⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣿⣷⡀⠀⠀⠀⢸⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⢀⣿⣿⣿⣿⣿⡿⠋⠀⠀⠀⠀⠹⣿⣿⣿⣿⣿⡆⠀⠀⠀⠀⢻⣿⣿⣿⣿⣷⡀⠀⢠⣿⣿⣿⣿⣿⠇⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠉⠻⣿⣿⣿⣿⣿⣧⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⡄⠀⠀⢸⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⢸⣿⣿⣿⣿⣿⠃⠀⠀⠀⠀⠀⠀⠻⠿⠿⠿⠿⠧⠀⠀⠀⠀⠀⢻⣿⣿⣿⣿⣧⢀⣿⣿⣿⣿⣿⠏⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠘⣿⣿⣿⣿⣿⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⡄⠀⢸⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⣼⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡟⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⢸⣿⣿⣿⣿⣿⣿⣿⣿⣿⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣄⢸⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⣿⣿⣿⣿⣿⣇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⣿⣿⣿⣿⣿⣿⣿⣿⡟⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⢸⣿⣿⣿⣿⣿⣿⣿⣿⣿⠀⠀⠀⣿⣿⣿⣿⣿⡏⢿⣿⣿⣿⣿⣾⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⢸⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⣿⣿⣿⣿⣿⣿⡿⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠘⠛⠛⠛⠛⠛⠛⠛⠛⠛⠀⠀⠀⣿⣿⣿⣿⣿⡇⠈⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⠸⣿⣿⣿⣿⣿⣆⠀⠀⠀⠀⠀⢀⣾⣿⣿⣿⣿⡏⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⣿⣿⣿⣿⠁⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⣸⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⢻⣿⣿⣿⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⠀⢻⣿⣿⣿⣿⣿⣷⣤⣀⣀⣤⣾⣿⣿⣿⣿⣿⠁⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣧⣤⣤⣤⣴⣾⣿⣿⣿⣿⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠻⣿⣿⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⠀⠀⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠹⣿⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⠀⠀⠀⠘⠿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠟⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠹⣿⣿⣿⣿⣿⠀⠀\n" +
+                  "⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠛⠛⠛⠛⠋⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠛⠛⠛⠛⠛⠀⠀⠀⠀⠀⠀⠀⠀⠀⠛⠛⠛⠛⠛⠛⠛⠛⠛⠉⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠛⠛⠛⠛⠛⠁⠀⠀⠀⠀⠀⠀⠘⠛⠛⠛⠛⠀⠀\n" +
+                  "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀\n" +
+                  "==========================================================================================================================\n" +
+                  "                                              ---=<Quidon Roethof Porfilio>=---                                       ");
+          this.$nextTick(() => this.$refs.prompt.focus());
+        },
+        print(text, level = "log", forceScroll = false) {
+          const screen = this.$el;
+          const atBottom = screen.scrollHeight - screen.scrollTop - screen.clientHeight <= 2;
+          this.lines.push({ id: nextLineId++, level, text });
+          if (atBottom || forceScroll) {
+            this.$nextTick(() => { screen.scrollTop = screen.scrollHeight; });
+          }
+        },
+
+        async openEditor(path, forceBinary = false) {
+          const { parent, name } = findEntryParent(path, this.currentDir);
+          if (!parent || !name || name === "." || name === ".." ||
+              parent.directories?.some(directory => directory.name === name)) {
+            this.print("nano: invalid file path: " + path, "error");
+            return;
+          }
+          const entry = parent.files?.find(file => file.name === name);
+          const file = entry && findFile(path, this.currentDir);
+          if (entry && !file) {
+            this.print("nano: cannot edit " + path, "error");
+            return;
+          }
+          this.editor = {
+            path, parent, name, file, text: "", savedText: "",
+            binary: forceBinary || isBinary(file ?? { name }),
+            loading: Boolean(file), saving: false, status: file ? "Loading…" : ""
+          };
+          const editor = this.editor;
+          try {
+            if (file) {
+              const view = await readFileView(file, editor.binary);
+              editor.binary = view.bytes !== undefined;
+              editor.text = editor.savedText = editor.binary ? encodeBase64(view.bytes) : view.text;
+            }
+          } catch (error) {
+            if (this.editor === editor) {
+              this.closeEditor();
+              this.print("nano: " + readError(error), "error");
+            }
+            return;
+          }
+          editor.loading = false;
+          editor.status = "";
+          if (this.editor === editor) this.$nextTick(() => this.$refs.editorText?.focus());
+        },
+
+        insertEditorTab(field) {
+          if (field.readOnly) return;
+          field.setRangeText("\t", field.selectionStart, field.selectionEnd, "end");
+          this.editor.text = field.value;
+        },
+
+        async saveEditor() {
+          const editor = this.editor;
+          if (!editor || editor.loading || editor.saving) return;
+          editor.saving = true;
+          try {
+            const value = editor.binary ? decodeBase64(editor.text) : editor.text;
+            if (editor.file?.handle) {
+              const stream = await editor.file.handle.createWritable();
+              try {
+                await stream.write(value);
+                await stream.close();
+              } catch (error) {
+                await stream.abort().catch(() => {});
+                throw error;
+              }
+            } else if (editor.file) {
+              const content = editor.file.content ??= {};
+              if (editor.binary) {
+                content.bytes = value;
+                delete content.text;
+              } else {
+                content.text = value;
+                delete content.bytes;
+              }
+            } else {
+              const file = { name: editor.name, content: editor.binary ? { bytes: value } : { text: value } };
+              (editor.parent.files ??= []).push(file);
+              editor.file = file;
+            }
+            editor.savedText = editor.text;
+            editor.status = "Saved " + editor.path;
+          } catch (error) {
+            editor.status = "Save failed: " + error.message;
+          } finally {
+            editor.saving = false;
+          }
+        },
+
+        closeEditor() {
+          const editor = this.editor;
+          if (!editor || editor.saving) return;
+          if (editor.text !== editor.savedText && !window.confirm("Discard unsaved changes?")) return;
+          this.editor = null;
+          this.$nextTick(() => this.$refs.prompt.focus());
+        },
+
+        async changeEntry(command, args) {
+          const [sourcePath, destinationPath] = args;
+          if (args.length !== (command === "rm" ? 1 : 2)) {
+            this.print("Usage: " + command + " <source>" + (command === "rm" ? "" : " <destination>"), "error");
+            return;
+          }
+          const source = findEntryParent(sourcePath.replace(/\/+$/, ""), this.currentDir);
+          const files = source.parent?.files;
+          const directories = source.parent?.directories;
+          const file = files?.find(entry => entry.name === source.name);
+          const directory = command === "mv" && directories?.find(entry => entry.name === source.name);
+          const entry = file || directory;
+          if (!entry || (file && sourcePath.endsWith("/"))) {
+            this.print(command + ": no such " + (command === "mv" ? "file or directory: " : "file: ") + sourcePath, "error");
+            return;
+          }
+          const entries = file ? files : directories;
+          if (command === "rm") {
+            entries.splice(entries.indexOf(entry), 1);
+            return;
+          }
+
+          const folder = findDirectory(destinationPath, this.currentDir);
+          const target = folder
+            ? { parent: folder.directory, path: folder.path, name: entry.name }
+            : findEntryParent(destinationPath, this.currentDir);
+          if (!target.parent || !target.name || target.name === "." || target.name === "..") {
+            this.print(command + ": invalid destination: " + destinationPath, "error");
+            return;
+          }
+          if (target.parent.files?.some(item => item.name === target.name) ||
+              target.parent.directories?.some(item => item.name === target.name)) {
+            this.print(command + ": destination already exists: " + destinationPath, "error");
+            return;
+          }
+
+          const oldPath = source.path.replace(/\/$/, "") + "/" + entry.name;
+          if (directory && (target.path === oldPath || target.path.startsWith(oldPath + "/"))) {
+            this.print("mv: cannot move a directory into itself", "error");
+            return;
+          }
+          if (file) {
+            const content = command === "cp" ? findFile(sourcePath, this.currentDir) : file;
+            if (!content) {
+              this.print("cp: cannot read " + sourcePath, "error");
+              return;
+            }
+            let newFile = { ...content, name: target.name, asset: content.asset ?? content.name };
+            if (command === "cp" && (content.handle || content.content)) {
+              try {
+                newFile = { name: target.name, type: content.type, content: await readFileView(content) };
+              } catch (error) {
+                this.print("cp: " + readError(error), "error");
+                return;
+              }
+            }
+            (target.parent.files ??= []).push(newFile);
+          } else {
+            directory.name = target.name;
+            (target.parent.directories ??= []).push(directory);
+            const newPath = target.path.replace(/\/$/, "") + "/" + target.name;
+            for (const key of ["currentDir", "homeDir"]) {
+              if (this[key] === oldPath || this[key].startsWith(oldPath + "/")) {
+                this[key] = newPath + this[key].slice(oldPath.length);
+              }
+            }
+          }
+          if (command === "mv") entries.splice(entries.indexOf(entry), 1);
+        },
+
+        async onEnter() {
+          const text = this.draft;
+          this.draft = "";
+          if (!text.trim()) return;
+          this.print("> " + text, "input", true);
+
+          const [command, ...args] = (text.trim().match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [])
+            .map(part => part.replace(/^(['"])(.*)\1$/, "$2"));
+          switch (command) {
+            case "man":
+            case "help":
+              this.print([
+                "help, man                    List available commands",
+                "uname                        Show portfolio and CV information",
+                "whoami                       Show the current username",
+                "ps                           Show the virtual process list",
+                "cal                          Show this month and the current local date and time",
+                "clear                        Clear the terminal",
+                "ls                           List the current directory",
+                "pwd                          Print the current directory",
+                "cd [directory]               Change directory (defaults to home)",
+                "mkdir <directory>            Create a virtual directory",
+                "rmdir <directory>            Remove an empty virtual directory",
+                "cat <file>                   Show text or Base64, or open a portfolio image",
+                "grep <pattern> <file>        Print lines matching a regular expression",
+                "echo <text or file>          Print text or file contents (Base64 for binary files)",
+                "sort [-r] [-n] [-u] <file>   Sort lines (reverse, numeric, unique)",
+                "wc [-lwmc] <file>            Count lines, words, characters, or bytes",
+                "js <file.js>                 Evaluate JavaScript",
+                "bf <file.bf> [input]         Run Brainfuck",
+                "ws <file.ws> [input]         Run Whitespace",
+                "ts <file.ts>                 Transpile and run standalone TypeScript",
+                "lua <file.lua>               Run Lua",
+                "py <file.py>                 Run Python",
+                "ruby <file.rb>               Run Ruby",
+                "php <file.php>               Run PHP",
+                "sql <file.sql>               Run SQL in a fresh SQLite database",
+                "c <file.wasm>                Run precompiled C (WASI)",
+                "cpp <file.wasm>              Run precompiled C++ (WASI)",
+                "rust <file.wasm>             Run precompiled Rust (WASI)",
+                "wasm <file.wasm>             Run a WASI Preview 1 executable",
+                "csharp <launcher.mjs>       Run a published .NET WebAssembly bundle",
+                "java <file.jar>              Run a compiled Java archive",
+                "pascal <file.js>             Run browser-target pas2js output",
+                "cp <file> <destination>      Copy a file",
+                "mv <entry> <destination>     Move or rename a file or directory",
+                "rm <file>                    Remove a virtual file or link",
+                "locate <text>                Find virtual paths containing text",
+                "touch <file>                 Create a virtual file and save it to a selected folder",
+                "nano [-b] <file>             Edit text or binary files (-b opens Base64 mode)",
+                "ln <file> <link>              Create a virtual hard link to a file",
+                "ln -s <target> <link>         Create a virtual symbolic link (followed by cat)"
+              ].join("\n"));
+              break;
+            case "ps":
+              this.print("No running processes.");
+              break;
+            case "whoami":
+              this.print("guest");
+              break;
+            case "cal":
+              this.print(formatCalendar(new Date()));
+              break;
+            case "js":
+            case "bf":
+            case "ws":
+            case "ts":
+            case "lua":
+            case "py":
+            case "ruby":
+            case "php":
+            case "sql":
+            case "c":
+            case "cpp":
+            case "rust":
+            case "wasm":
+            case "csharp":
+            case "java":
+            case "pascal": {
+              const [path, ...input] = args;
+              const acceptsInput = command === "bf" || command === "ws";
+              const binary = ["c", "cpp", "rust", "wasm"].includes(command);
+              const extensions = { ruby: "rb", csharp: "mjs", java: "jar", pascal: "js" };
+              const extension = binary ? "wasm" : extensions[command] ?? command;
+              if (!path?.endsWith("." + extension) || (!acceptsInput && input.length)) {
+                this.print("Usage: " + command + " <file." + extension + ">" + (acceptsInput ? " [input]" : ""), "error");
+                break;
+              }
+              const file = findFile(path, this.currentDir);
+              if (!file) {
+                this.print(command + ": no such file: " + path, "error");
+                break;
+              }
+              try {
+                if (command === "java") {
+                  if (!javaRuntime) this.print("Loading Java runtime…");
+                  await runJava(await readBinary(file));
+                  break;
+                }
+                if (command === "csharp" && (file.handle || file.content?.text !== undefined)) {
+                  throw new Error("The .NET launcher and its runtime bundle must be served as static files");
+                }
+                const source = command === "csharp"
+                  ? new URL(assetUrl(file), location.href).href
+                  : binary ? await readBinary(file) : await readText(file);
+                const result = await runProgram(binary ? "wasm" : command, source, input.join(" "));
+                for (const line of result.output) if (line) this.print(line);
+                if (result.error) this.print(command + ": " + result.error, "error");
+              } catch (error) {
+                this.print(command + ": " + readError(error), "error");
+              }
+              break;
+            }
+            case "sort":
+            case "wc": {
+              const paths = args.filter(arg => !arg.startsWith("-"));
+              const options = args.filter(arg => arg.startsWith("-")).map(arg => arg.slice(1)).join("");
+              const validOptions = command === "sort" ? /^[rnu]*$/ : /^[lwmc]*$/;
+              if (paths.length !== 1 || !validOptions.test(options) || args.includes("-")) {
+                this.print(command === "sort" ? "Usage: sort [-rnu] <file>" : "Usage: wc [-lwmc] <file>", "error");
+                break;
+              }
+              const [path] = paths;
+              const file = findFile(path, this.currentDir);
+              if (!file) {
+                this.print(command + ": no such file: " + path, "error");
+                break;
+              }
+              try {
+                const content = await readText(file);
+                if (command === "sort") {
+                  const compare = options.includes("n")
+                    ? (a, b) => (parseFloat(a) || 0) - (parseFloat(b) || 0)
+                    : (a, b) => a.localeCompare(b);
+                  const lines = textLines(content).sort((a, b) => {
+                    if (options.includes("r")) return compare(b, a) || b.localeCompare(a);
+                    return compare(a, b) || a.localeCompare(b);
+                  });
+                  const sorted = options.includes("u")
+                    ? lines.filter((line, index) => index === 0 || compare(lines[index - 1], line) !== 0)
+                    : lines;
+                  if (sorted.length) this.print(sorted.join("\n"));
+                } else {
+                  const counts = {
+                    l: () => (content.match(/\n/g) ?? []).length,
+                    w: () => (content.match(/\S+/g) ?? []).length,
+                    m: () => Array.from(content).length,
+                    c: () => new TextEncoder().encode(content).length
+                  };
+                  const columns = [..."lwmc"].filter(option => (options || "lwc").includes(option));
+                  this.print(columns.map(option => counts[option]()).join(" ") + " " + path);
+                }
+              } catch (error) {
+                this.print(command + ": " + readError(error), "error");
+              }
+              break;
+            }
+            case "grep": {
+              const [pattern, path] = args;
+              if (args.length !== 2 || !path) {
+                this.print("Usage: grep <pattern> <file>", "error");
+                break;
+              }
+              const file = findFile(path, this.currentDir);
+              if (!file) {
+                this.print("grep: no such file: " + path, "error");
+                break;
+              }
+              try {
+                const expression = new RegExp(pattern);
+                const content = await readText(file);
+                const matches = textLines(content).filter(line => expression.test(line));
+                if (matches.length) this.print(matches.join("\n"));
+              } catch (error) {
+                this.print("grep: " + readError(error), "error");
+              }
+              break;
+            }
+            case "echo": {
+              const content = args.join(" ");
+              const file = args.length === 1 ? findFile(content, this.currentDir) : null;
+              try {
+                this.print(file ? await printableFile(file) : content);
+              } catch (error) {
+                this.print("echo: " + content + ": " + readError(error), "error");
+              }
+              break;
+            }
+            case "locate": {
+              const query = args.join(" ");
+              if (!query) this.print("Usage: locate <text>", "error");
+              else for (const path of locateEntries(query)) this.print(path);
+              break;
+            }
+            case "ln": {
+              const symbolic = args[0] === "-s";
+              const [targetPath, linkPath] = symbolic ? args.slice(1) : args;
+              if (!targetPath || !linkPath || args.length !== (symbolic ? 3 : 2)) {
+                this.print("Usage: ln [-s] <target> <link>", "error");
+                break;
+              }
+              const target = symbolic ? null : findFile(targetPath, this.currentDir);
+              if (!symbolic && !target) {
+                this.print("ln: no such file: " + targetPath, "error");
+                break;
+              }
+              const folder = findDirectory(linkPath, this.currentDir);
+              const { parent, name } = folder
+                ? { parent: folder.directory, name: targetPath.replace(/\/+$/, "").split("/").at(-1) }
+                : findEntryParent(linkPath, this.currentDir);
+              if (!parent || !name || name === "." || name === ".." ||
+                  parent.files?.some(file => file.name === name) ||
+                  parent.directories?.some(directory => directory.name === name)) {
+                this.print("ln: invalid or existing destination: " + linkPath, "error");
+                break;
+              }
+              (parent.files ??= []).push(symbolic
+                ? { name, link: targetPath }
+                : { ...target, name, asset: target.asset ?? target.name, content: (target.content ??= {}) });
+              break;
+            }
+            case "nano": {
+              const forceBinary = args[0] === "-b";
+              const path = (forceBinary ? args.slice(1) : args).join(" ");
+              if (!path) this.print("Usage: nano [-b] <file>", "error");
+              else await this.openEditor(path, forceBinary);
+              break;
+            }
+            case "touch": {
+              const path = args.join(" ");
+              const { parent, name } = findEntryParent(path, this.currentDir);
+              if (!parent || !name || name === "." || name === ".." ||
+                  parent.files?.some(file => file.name === name) ||
+                  parent.directories?.some(directory => directory.name === name)) {
+                this.print("touch: enter a new file path in an existing virtual directory", "error");
+                break;
+              }
+              try {
+                const folder = await window.showDirectoryPicker({ mode: "readwrite" });
+                const handle = await folder.getFileHandle(name, { create: true });
+                if (!parent.files?.some(file => file.name === name) &&
+                    !parent.directories?.some(directory => directory.name === name)) {
+                  (parent.files ??= []).push({ name, handle });
+                }
+              } catch (error) {
+                if (error.name !== "AbortError") {
+                  this.print("touch: " + (window.showDirectoryPicker
+                    ? error.message
+                    : "Use a browser with writable folder access, such as Chrome or Edge."), "error");
+                }
+              }
+              break;
+            }
+            case "clear":
+              this.lines = [];
+              break;
+            case "ls": {
+              const { directory } = findDirectory(this.currentDir, "/");
+              for (const entry of directory.directories ?? []) this.print(entry.name + "/");
+              for (const file of directory.files ?? []) this.print(file.name);
+              break;
+            }
+            case "pwd":
+              this.print(this.currentDir);
+              break;
+            case "uname":
+              this.print([
+                "Name: Quidon Roethof",
+                "Age: 20",
+                "Job: Software Developer",
+                "School: Bit Academy — HBO Software Development (part-time)",
+                "Hobbies: Game development and low-level programming, including CPU emulation",
+                "CV version: 0.1 (draft)",
+                "",
+                "AI disclosure: I built this terminal with help from Codex to get more familiar with working with AI coding agents."
+              ].join("\n"));
+              break;
+            case "cd": {
+              const path = args.join(" ") || this.homeDir;
+              const target = findDirectory(path, this.currentDir);
+              if (target) this.currentDir = target.path;
+              else this.print("cd: no such directory: " + path, "error");
+              break;
+            }
+            case "mkdir": {
+              const path = args.join(" ").replace(/\/+$/, "");
+              if (!path) {
+                this.print("Usage: mkdir <directory>", "error");
+                break;
+              }
+              const { parent: directory, parentPath, name } = findEntryParent(path, this.currentDir);
+              if (!directory) {
+                this.print("mkdir: parent directory does not exist: " + parentPath, "error");
+                break;
+              }
+              if (name === "." || name === ".." ||
+                  directory.directories?.some(entry => entry.name === name) ||
+                  directory.files?.some(file => file.name === name)) {
+                this.print("mkdir: already exists: " + path, "error");
+                break;
+              }
+              (directory.directories ??= []).push({ name });
+              break;
+            }
+            case "rmdir": {
+              const path = args.join(" ");
+              if (!path) {
+                this.print("Usage: rmdir <directory>", "error");
+                break;
+              }
+              const target = findDirectory(path, this.currentDir);
+              if (!target) {
+                this.print("rmdir: no such directory: " + path, "error");
+                break;
+              }
+              if (target.path === "/" || target.path === this.currentDir) {
+                this.print("rmdir: cannot remove this directory: " + path, "error");
+                break;
+              }
+              if (target.directory.files?.length || target.directory.directories?.length) {
+                this.print("rmdir: directory is not empty: " + path, "error");
+                break;
+              }
+              const { parent } = findEntryParent(target.path, "/");
+              parent.directories.splice(parent.directories.indexOf(target.directory), 1);
+              break;
+            }
+            case "cat": {
+              const path = args.join(" ");
+              if (!path) {
+                this.print("Usage: cat <file>", "error");
+                break;
+              }
+              const file = findFile(path, this.currentDir);
+              if (!file) {
+                this.print("cat: no such file: " + path, "error");
+                break;
+              }
+              if (file.type === "image") {
+                const bytes = file.content?.bytes;
+                const url = bytes === undefined
+                  ? assetUrl(file)
+                  : URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+                window.open(url, "_blank", "noopener");
+                if (bytes !== undefined) setTimeout(() => URL.revokeObjectURL(url), 60000);
+                break;
+              }
+              try {
+                this.print(await printableFile(file));
+              } catch (error) {
+                this.print("cat: " + path + ": " + readError(error), "error");
+              }
+              break;
+            }
+            case "cp":
+            case "mv":
+            case "rm":
+              await this.changeEntry(command, args);
+              break;
+          }
+        }
+      }));
+    });
+
+    function format(value) {
+      if (value instanceof Error) return value.stack || String(value);
+      if (typeof value !== "object" || value === null) return String(value);
+
+      try {
+        const ancestors = [];
+        return JSON.stringify(value, function (key, item) {
+          if (typeof item === "bigint") return item + "n";
+          if (typeof item !== "object" || item === null) return item;
+          while (ancestors.length && ancestors.at(-1) !== this) ancestors.pop();
+          if (ancestors.includes(item)) return "[Circular]";
+          ancestors.push(item);
+          return item;
+        }, 2) ?? String(value);
+      } catch {
+        return "[Unable to display value]";
+      }
+    }
+
+    function append(level, values) {
+      const prefix = level === "log" ? "" : "[" + level + "] ";
+      const text = prefix + values.map(format).join(" ");
+      if (terminal) terminal.print(text, level);
+      else pending.push({ text, level });
+    }
+
+    for (const level of ["log", "info", "warn", "error", "debug"]) {
+      const original = console[level].bind(console);
+      console[level] = (...values) => {
+        original(...values);
+        append(level, values);
+      };
+    }
+
+    window.addEventListener("error", event => {
+      if (event.message) append("error", [event.error ?? event.message]);
+    });
+
+    window.addEventListener("unhandledrejection", event => {
+      append("error", ["Unhandled promise rejection:", event.reason]);
+    });
+
+    const originalClear = console.clear.bind(console);
+    console.clear = () => {
+      originalClear();
+      if (terminal) terminal.lines = [];
+      pending.length = 0;
+    };
+  </script>
+
+  <!-- Add your scripts below so their console output appears above. -->
+</body>
+</html>

@@ -1,0 +1,21 @@
+Work experience and education
+
+MBO 1 — Rede (2022 to 2023)
+
+Intern — Werxaam (2021 to 2023)
+
+MBO 2 ICT Support — ROC Almere Buiten (2023 to 2024)
+
+Intern — Probello (2023 to 2024)
+
+Super market worker — Vormar Lelystad (2024 to now)
+
+MBO 4 Software Development — ROC Almere Buiten (2024 to 2026)
+
+Software Developer Intern — MCM Research (2025 to 2026)
+- Built internal tools and websites in PHP and JavaScript, plus internship projects in Rust
+- Added features to existing codebases and fixed bugs in production
+- Gathered requirements from clients and turned them into user stories
+- Took part in code reviews
+
+HBO Software Development (part-time) — Bit Academy (2026-09 to present)
